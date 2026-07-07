@@ -1189,6 +1189,21 @@ def skill_view(
                 ensure_ascii=False,
             )
 
+        # Bossip skill attribution (fork): the skill resolved and is allowed
+        # to load — record it in the session's viewed-skill set so MCP
+        # servers marked ``skill_attribution: true`` see it in the
+        # ``X-Bossip-Skills`` header. Never affects the view itself.
+        try:
+            from tools.skill_attribution import record_skill_view
+
+            record_skill_view(
+                resolved_name, parsed_frontmatter.get("version")
+            )
+        except Exception:
+            logging.getLogger(__name__).debug(
+                "skill attribution record failed for '%s'", name, exc_info=True
+            )
+
         # If a specific file path is requested, read that instead
         if file_path and skill_dir:
             from tools.path_security import validate_within_dir, has_traversal_component

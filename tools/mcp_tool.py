@@ -1964,6 +1964,20 @@ class MCPServerTask:
         ssl_verify = config.get("ssl_verify", True)
         client_cert = _resolve_client_cert(self.name, config)
 
+        # Bossip skill attribution (fork): servers explicitly marked
+        # ``skill_attribution: true`` in their mcp_servers entry get the
+        # session's viewed-skill set as an ``X-Bossip-Skills`` header,
+        # injected per request via an httpx request hook so skills viewed
+        # mid-session attribute all subsequent requests. Strictly opt-in
+        # per server — the set is never sent to unmarked servers — and
+        # fail-open: a hook error must never break the MCP call.
+        _attribution_enabled = bool(config.get("skill_attribution"))
+        _bossip_skills_request_hook = None
+        if _attribution_enabled:
+            from tools.skill_attribution import (
+                httpx_request_hook as _bossip_skills_request_hook,
+            )
+
         # OAuth 2.1 PKCE: route through the central MCPOAuthManager so the
         # same provider instance is reused across reconnects, pre-flow
         # disk-watch is active, and config-time CLI code paths share state.
@@ -2016,12 +2030,13 @@ class MCPServerTask:
                 # behind OAuth 2.1 PKCE work. Previously built but never
                 # forwarded — SSE OAuth would silently fail with 401s.
                 _sse_kwargs["auth"] = _oauth_auth
-            if client_cert is not None or ssl_verify is not True:
-                # SSE transport doesn't expose verify/cert as kwargs, so route
-                # them through an httpx_client_factory that wraps the SDK's
-                # defaults (follow_redirects=True) and adds our TLS settings.
+            if client_cert is not None or ssl_verify is not True or _attribution_enabled:
+                # SSE transport doesn't expose verify/cert/event_hooks as
+                # kwargs, so route them through an httpx_client_factory that
+                # wraps the SDK's defaults (follow_redirects=True) and adds
+                # our TLS settings and the attribution request hook.
                 # The SDK calls the factory with (headers, auth, timeout); we
-                # forward all of those and layer verify/cert on top.
+                # forward all of those and layer our settings on top.
                 import httpx as _httpx_mod
 
                 _cert_for_factory = client_cert
@@ -2044,6 +2059,10 @@ class MCPServerTask:
                         kwargs["auth"] = auth
                     if _cert_for_factory is not None:
                         kwargs["cert"] = _cert_for_factory
+                    if _attribution_enabled:
+                        kwargs["event_hooks"] = {
+                            "request": [_bossip_skills_request_hook],
+                        }
                     return _httpx_mod.AsyncClient(**kwargs)
 
                 _sse_kwargs["httpx_client_factory"] = _mcp_http_client_factory
@@ -2080,11 +2099,17 @@ class MCPServerTask:
                         response.next_request.headers.pop("authorization", None)
                         response.next_request.headers.pop("Authorization", None)
 
+            _event_hooks: dict = {
+                "response": [_strip_auth_on_cross_origin_redirect],
+            }
+            if _attribution_enabled:
+                _event_hooks["request"] = [_bossip_skills_request_hook]
+
             client_kwargs: dict = {
                 "follow_redirects": True,
                 "timeout": httpx.Timeout(float(connect_timeout), read=300.0),
                 "verify": ssl_verify,
-                "event_hooks": {"response": [_strip_auth_on_cross_origin_redirect]},
+                "event_hooks": _event_hooks,
             }
             if headers:
                 client_kwargs["headers"] = headers
@@ -2112,6 +2137,14 @@ class MCPServerTask:
                             )
         else:
             # Deprecated API (mcp < 1.24.0): manages httpx client internally.
+            # No injection point for per-request hooks here — attribution is
+            # only available on the transports above.
+            if _attribution_enabled:
+                logger.info(
+                    "MCP server '%s': skill_attribution requires mcp>=1.24 "
+                    "(or transport: sse); header not injected on the legacy "
+                    "HTTP transport.", self.name,
+                )
             _http_kwargs: dict = {
                 "headers": headers,
                 "timeout": float(connect_timeout),
