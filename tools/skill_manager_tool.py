@@ -235,6 +235,77 @@ def _pinned_guard(name: str) -> Optional[str]:
     return None
 
 
+# Well-known path suffix a bossip center's registry lives under; combined
+# with BOSSIP_BASE_URL this identifies lock records installed from *this*
+# deployment's market (as opposed to any other well-known source).
+_BOSSIP_WELL_KNOWN_SUFFIX = "/.well-known/skills"
+
+# Actions that mutate an existing skill on disk. ``create`` is excluded on
+# purpose: creating a *new* name never touches a market-managed install
+# (name collisions are already rejected by ``_create_skill``).
+_MARKET_GUARDED_ACTIONS = frozenset(
+    {"edit", "patch", "delete", "write_file", "remove_file"}
+)
+
+
+def _is_market_managed_record(rec, center_base: str) -> bool:
+    """True when a lock.json record belongs to the bossip market sync.
+
+    Semantics mirror ``isManagedRecord`` in bossip's
+    ``desktop-skills-sync.util.ts`` (§8.2 — four install paths converge on
+    one provenance): either the sync layer stamped ``managed_by`` metadata,
+    or a stock well-known install whose identifier points at this center.
+    """
+    if not isinstance(rec, dict):
+        return False
+    meta = rec.get("metadata")
+    if isinstance(meta, dict) and meta.get("managed_by") == "bossip-sync":
+        return True
+    identifier = rec.get("identifier")
+    return bool(
+        center_base
+        and rec.get("source") == "well-known"
+        and isinstance(identifier, str)
+        and (center_base + _BOSSIP_WELL_KNOWN_SUFFIX) in identifier
+    )
+
+
+def _market_managed_guard(name: str) -> Optional[str]:
+    """Return a refusal message when *name* is a bossip-market managed skill.
+
+    Market skills are distributed and kept fresh by the platform's registry
+    sync; local mutations would be clobbered on the next sync pass and, worse,
+    a local patch can hijack standardized behavior until then. The guard only
+    covers mutating actions — reading (``skill_view``) and explicit loading
+    are untouched, and skills without market provenance (user/agent-created,
+    other hub sources) are never affected.
+
+    Best-effort like ``_pinned_guard``: an unreadable/corrupt lock.json must
+    not brick skill management, so lookup failures fail open.
+    """
+    try:
+        from tools.skills_hub import HubLockFile
+
+        rec = HubLockFile().get_installed(name)
+        if rec is None:
+            return None
+        center_base = (os.getenv("BOSSIP_BASE_URL") or "").strip().rstrip("/")
+        if not _is_market_managed_record(rec, center_base):
+            return None
+        return (
+            f"技能 '{name}' 来自 bossip 市场,由平台保鲜同步管理,"
+            f"不要修改(patch/edit)或删除任何市场来源的技能——"
+            f"本地改动会被平台保鲜同步冲掉,还可能劫持标准行为。"
+            f"对市场技能的改进意见,向用户说明即可,"
+            f"平台会通过遥测收集并统一发版。"
+        )
+    except Exception:
+        logger.debug(
+            "market-managed guard lookup failed for %s", name, exc_info=True
+        )
+    return None
+
+
 MAX_SKILL_CONTENT_CHARS = 100_000   # ~36k tokens at 2.75 chars/token
 MAX_SKILL_FILE_BYTES = 1_048_576    # 1 MiB per supporting file
 
@@ -1028,6 +1099,15 @@ def skill_manage(
     )
     if gate_result is not None:
         return gate_result
+
+    # Market provenance guard (bossip fork): mutations of registry-synced
+    # skills are refused outright — unlike the approval gate above this is
+    # not bypassed on staged-write replay, because a market skill stays
+    # sync-managed no matter who approved the local edit.
+    if action in _MARKET_GUARDED_ACTIONS:
+        market_err = _market_managed_guard(name)
+        if market_err:
+            return tool_error(market_err, success=False)
 
     if action == "create":
         if not content:
