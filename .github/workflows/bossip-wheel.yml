@@ -1,0 +1,68 @@
+name: Bossip wheel
+
+# Builds the bossip fork wheel (version 0.17.0+bossip.N from pyproject.toml).
+#
+# - push to bossip/** branches / manual dispatch → wheel as a build artifact
+#   (smoke check that the fork always builds).
+# - push of a bossip-v* tag → wheel attached to a GitHub Release, giving a
+#   stable public download URL that update-hermes.sh can pip-install
+#   directly onto desktops (it accepts a pip spec or a wheel URL).
+
+on:
+  push:
+    branches: ["bossip/**"]
+    tags: ["bossip-v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write # tag builds create/refresh a GitHub Release
+
+concurrency:
+  group: bossip-wheel-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  wheel:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build wheel
+        run: |
+          python -m pip install --upgrade build
+          python -m build --wheel
+
+      - name: Smoke-check wheel installs and imports
+        run: |
+          python -m venv /tmp/smoke
+          /tmp/smoke/bin/pip install --quiet dist/*.whl
+          /tmp/smoke/bin/python - <<'EOF'
+          from importlib.metadata import version
+          v = version("hermes-agent")
+          assert v.startswith("0.17.0+bossip."), f"unexpected version: {v}"
+          import tools.skill_attribution  # fork module present in the wheel
+          print("wheel ok:", v)
+          EOF
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hermes-agent-bossip-wheel
+          path: dist/*.whl
+          if-no-files-found: error
+
+      - name: Attach wheel to GitHub Release (tags only)
+        if: startsWith(github.ref, 'refs/tags/bossip-v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$GITHUB_REF_NAME" \
+            --notes "hermes-agent bossip fork wheel (base: upstream v2026.6.19 / 0.17.0). Install on desktops via update-hermes.sh with the .whl asset URL." \
+            || true
+          gh release upload "$GITHUB_REF_NAME" dist/*.whl \
+            --repo "$GITHUB_REPOSITORY" --clobber
