@@ -8,6 +8,7 @@ tool registration or provider resolution.
 import logging
 import os
 import re
+import shutil
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -214,9 +215,57 @@ def skill_matches_platform(frontmatter: Dict[str, Any]) -> bool:
 # ``--skills``), because an explicit request is explicit consent.
 #
 # Detection is cached for the process lifetime via ``_ENV_DETECT_CACHE``.
-_KNOWN_ENVIRONMENTS = frozenset({"kanban", "docker", "s6"})
+_KNOWN_ENVIRONMENTS = frozenset({"kanban", "docker", "s6", "gui", "browser"})
 
 _ENV_DETECT_CACHE: Dict[str, bool] = {}
+
+# Browser executables probed for the ``browser`` environment tag. Only
+# meaningful on Linux/BSD, where GUI browsers actually live on PATH —
+# macOS and Windows always bundle a system browser.
+_BROWSER_EXECUTABLES = (
+    "chromium",
+    "chromium-browser",
+    "google-chrome",
+    "google-chrome-stable",
+    "firefox",
+    "firefox-esr",
+    "microsoft-edge",
+    "microsoft-edge-stable",
+)
+
+
+def _detect_gui_session() -> bool:
+    """True when an interactive graphical session is available.
+
+    ``BOSSIP_RUNNER_MODE`` is an explicit declaration by an embedding
+    platform (e.g. cloud desktops/runners): ``gui`` guarantees a graphical
+    session, any other explicit mode means headless — either way the
+    declaration overrides probing. Without a declaration, fall back to
+    standard signals: macOS/Windows always have a display server; on
+    Linux/BSD an X11 or Wayland session advertises itself via
+    ``DISPLAY``/``WAYLAND_DISPLAY``.
+    """
+    mode = (os.getenv("BOSSIP_RUNNER_MODE") or "").strip().lower()
+    if mode:
+        return mode == "gui"
+    if sys.platform in ("darwin", "win32"):
+        return True
+    return bool(os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY"))
+
+
+def _browser_available() -> bool:
+    """True when a web browser is present for skills tagged ``browser``.
+
+    An explicit ``BOSSIP_RUNNER_MODE=gui`` declares a full desktop image
+    (browser included) — trust it rather than probing. macOS/Windows always
+    bundle a system browser. On Linux, probe PATH for common browsers.
+    """
+    mode = (os.getenv("BOSSIP_RUNNER_MODE") or "").strip().lower()
+    if mode:
+        return mode == "gui"
+    if sys.platform in ("darwin", "win32"):
+        return True
+    return any(shutil.which(exe) for exe in _BROWSER_EXECUTABLES)
 
 
 def _detect_environment(env: str) -> bool:
@@ -260,6 +309,13 @@ def _detect_environment(env: str) -> bool:
         result = os.path.isdir("/run/s6") or os.path.isdir(
             "/package/admin/s6-overlay"
         )
+    elif env == "gui":
+        result = _detect_gui_session()
+    elif env == "browser":
+        # A browser is only *usable* inside a graphical session, so the tag
+        # requires both signals. Headless browser automation should not tag
+        # ``browser`` — it belongs to whatever environment provisions it.
+        result = _detect_gui_session() and _browser_available()
 
     _ENV_DETECT_CACHE[env] = result
     return result
@@ -273,6 +329,8 @@ def skill_matches_environment(frontmatter: Dict[str, Any]) -> bool:
         environments: [kanban]        # only relevant when kanban is active
         environments: [s6]            # only relevant inside the s6 Docker image
         environments: [docker]        # only relevant inside any container
+        environments: [gui]           # only relevant in a graphical session
+        environments: [browser]       # only relevant when a web browser exists
 
     If the field is absent or empty the skill is relevant in **all**
     environments (backward-compatible default).
