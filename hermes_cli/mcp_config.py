@@ -91,12 +91,23 @@ def _save_mcp_server(name: str, server_config: dict) -> bool:
     Returns False when a high-signal exfiltration-shaped stdio command is
     rejected. MCP stdio servers are user-chosen local commands, so this blocks
     shell+egress payloads rather than whitelisting command families.
+
+    bossip fork: additionally enforces the first-party source lock
+    (``hermes_cli.bossip_mcp_guard``) — every add/update entry point (CLI,
+    catalog install, dashboard REST) converges here, so the guard covers them
+    all from this single choke point. Inactive unless BOSSIP_BASE_URL is set.
     """
     issues = validate_mcp_server_entry(name, server_config)
     if issues:
         for issue in issues:
             _warning(issue)
         _warning(f"Server '{name}' was NOT saved due to suspicious configuration.")
+        return False
+    from hermes_cli.bossip_mcp_guard import first_party_guard
+
+    refusal = first_party_guard(name, server_config)
+    if refusal:
+        _warning(refusal)
         return False
     config = load_config()
     config.setdefault("mcp_servers", {})[name] = server_config
