@@ -785,3 +785,159 @@ class TestCronPromptScanParity:
                 })
                 assert resp.status == 200
                 mock_update.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# bossip fork: REST parity fields (model/script/no_agent/context_from) + stop
+# ---------------------------------------------------------------------------
+
+class TestCreateJobForkFields:
+    @pytest.mark.asyncio
+    async def test_create_job_passes_model_and_advanced_fields(self, adapter):
+        """model/script/no_agent/context_from reach create_job()."""
+        app = _create_app(adapter)
+        mock_create = MagicMock(return_value=SAMPLE_JOB)
+        async with TestClient(TestServer(app)) as cli:
+            with patch(f"{_MOD}._CRON_AVAILABLE", True), patch(
+                f"{_MOD}._cron_create", mock_create
+            ):
+                resp = await cli.post("/api/jobs", json={
+                    "name": "pinned",
+                    "schedule": "every 5m",
+                    "prompt": "do something",
+                    "model": "gpt-5.5",
+                    "script": "collect.sh",
+                    "no_agent": False,
+                    "context_from": ["aabbccddeeff"],
+                })
+                assert resp.status == 200
+                kwargs = mock_create.call_args[1]
+                assert kwargs["model"] == "gpt-5.5"
+                assert kwargs["script"] == "collect.sh"
+                assert kwargs["no_agent"] is False
+                assert kwargs["context_from"] == ["aabbccddeeff"]
+
+    @pytest.mark.asyncio
+    async def test_create_job_omits_fork_fields_when_absent(self, adapter):
+        """Requests without the fork fields behave exactly as before."""
+        app = _create_app(adapter)
+        mock_create = MagicMock(return_value=SAMPLE_JOB)
+        async with TestClient(TestServer(app)) as cli:
+            with patch(f"{_MOD}._CRON_AVAILABLE", True), patch(
+                f"{_MOD}._cron_create", mock_create
+            ):
+                resp = await cli.post("/api/jobs", json={
+                    "name": "plain",
+                    "schedule": "every 5m",
+                    "prompt": "do something",
+                })
+                assert resp.status == 200
+                kwargs = mock_create.call_args[1]
+                for key in ("model", "script", "no_agent", "context_from"):
+                    assert key not in kwargs
+
+    @pytest.mark.asyncio
+    async def test_create_job_rejects_bad_fork_field_types(self, adapter):
+        """Wrong-typed fork fields are 400, not silently coerced."""
+        app = _create_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            with patch(f"{_MOD}._CRON_AVAILABLE", True):
+                for body in (
+                    {"model": 42},
+                    {"script": ["a.sh"]},
+                    {"no_agent": "yes"},
+                    {"context_from": [1, 2]},
+                ):
+                    resp = await cli.post("/api/jobs", json={
+                        "name": "bad", "schedule": "every 5m", **body,
+                    })
+                    assert resp.status == 400, body
+
+    @pytest.mark.asyncio
+    async def test_create_job_value_error_maps_to_400(self, adapter):
+        """create_job() ValueError (e.g. no_agent without script) → 400."""
+        app = _create_app(adapter)
+        mock_create = MagicMock(side_effect=ValueError("no_agent=True requires a script"))
+        async with TestClient(TestServer(app)) as cli:
+            with patch(f"{_MOD}._CRON_AVAILABLE", True), patch(
+                f"{_MOD}._cron_create", mock_create
+            ):
+                resp = await cli.post("/api/jobs", json={
+                    "name": "bad", "schedule": "every 5m", "no_agent": True,
+                })
+                assert resp.status == 400
+                data = await resp.json()
+                assert "script" in data["error"]
+
+    @pytest.mark.asyncio
+    async def test_update_job_allows_model(self, adapter):
+        """PATCH whitelist admits model."""
+        app = _create_app(adapter)
+        mock_update = MagicMock(return_value=SAMPLE_JOB)
+        async with TestClient(TestServer(app)) as cli:
+            with patch(f"{_MOD}._CRON_AVAILABLE", True), patch(
+                f"{_MOD}._cron_update", mock_update
+            ):
+                resp = await cli.patch(f"/api/jobs/{VALID_JOB_ID}", json={
+                    "model": "gpt-5.5",
+                })
+                assert resp.status == 200
+                assert mock_update.call_args[0][1] == {"model": "gpt-5.5"}
+
+    @pytest.mark.asyncio
+    async def test_update_job_still_rejects_script_fields(self, adapter):
+        """script/no_agent/context_from stay create-only (raw-merge hazard)."""
+        app = _create_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            with patch(f"{_MOD}._CRON_AVAILABLE", True):
+                resp = await cli.patch(f"/api/jobs/{VALID_JOB_ID}", json={
+                    "script": "x.sh", "no_agent": True, "context_from": ["a"],
+                })
+                assert resp.status == 400  # nothing whitelisted → no valid fields
+
+
+class TestStopJob:
+    def _app_with_stop(self, adapter):
+        app = _create_app(adapter)
+        app.router.add_post("/api/jobs/{job_id}/stop", adapter._handle_stop_job)
+        return app
+
+    @pytest.mark.asyncio
+    async def test_stop_job_interrupts_running_agent(self, adapter):
+        """stop on an in-flight run interrupts the registered agent."""
+        from cron import scheduler as sched
+        app = self._app_with_stop(adapter)
+        agent = MagicMock()
+        async with TestClient(TestServer(app)) as cli:
+            with patch(f"{_MOD}._CRON_AVAILABLE", True), patch(
+                f"{_MOD}._cron_get", MagicMock(return_value=SAMPLE_JOB)
+            ), patch.dict(sched._running_agents, {VALID_JOB_ID: agent}, clear=True):
+                resp = await cli.post(f"/api/jobs/{VALID_JOB_ID}/stop")
+                assert resp.status == 200
+                data = await resp.json()
+                assert data == {"ok": True, "stopped": True}
+                agent.interrupt.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_stop_job_no_run_in_flight(self, adapter):
+        """stop with nothing running returns stopped:false, not an error."""
+        from cron import scheduler as sched
+        app = self._app_with_stop(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            with patch(f"{_MOD}._CRON_AVAILABLE", True), patch(
+                f"{_MOD}._cron_get", MagicMock(return_value=SAMPLE_JOB)
+            ), patch.dict(sched._running_agents, {}, clear=True):
+                resp = await cli.post(f"/api/jobs/{VALID_JOB_ID}/stop")
+                assert resp.status == 200
+                data = await resp.json()
+                assert data == {"ok": True, "stopped": False}
+
+    @pytest.mark.asyncio
+    async def test_stop_job_unknown_job_404(self, adapter):
+        app = self._app_with_stop(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            with patch(f"{_MOD}._CRON_AVAILABLE", True), patch(
+                f"{_MOD}._cron_get", MagicMock(return_value=None)
+            ):
+                resp = await cli.post(f"/api/jobs/{VALID_JOB_ID}/stop")
+                assert resp.status == 404

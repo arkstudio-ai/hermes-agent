@@ -3130,8 +3130,11 @@ class APIServerAdapter(BasePlatformAdapter):
     # ------------------------------------------------------------------
 
     _JOB_ID_RE = __import__("re").compile(r"[a-f0-9]{12}")
-    # Allowed fields for update — prevents clients injecting arbitrary keys
-    _UPDATE_ALLOWED_FIELDS = {"name", "schedule", "prompt", "deliver", "skills", "skill", "repeat", "enabled"}
+    # Allowed fields for update — prevents clients injecting arbitrary keys.
+    # bossip fork: "model" added so orchestrators can pin the per-job model
+    # (update_job merges values raw, so only plain-string fields belong here;
+    # script/no_agent/context_from stay create-only where they get normalized).
+    _UPDATE_ALLOWED_FIELDS = {"name", "schedule", "prompt", "deliver", "skills", "skill", "repeat", "enabled", "model"}
     _MAX_NAME_LENGTH = 200
     _MAX_PROMPT_LENGTH = 5000
 
@@ -3189,6 +3192,29 @@ class APIServerAdapter(BasePlatformAdapter):
             deliver = body.get("deliver", "local")
             skills = body.get("skills")
             repeat = body.get("repeat")
+            # bossip fork: expose fields create_job() already supports so REST
+            # orchestrators get parity with the CLI tool layer — model pins the
+            # per-job model (config-drift guard skips jobs whose model vanished
+            # from config; an explicit pin survives global default changes),
+            # script/no_agent/context_from enable script-fed and chained jobs.
+            model = body.get("model")
+            script = body.get("script")
+            no_agent = body.get("no_agent")
+            context_from = body.get("context_from")
+
+            if model is not None and not isinstance(model, str):
+                return web.json_response({"error": "model must be a string"}, status=400)
+            if script is not None and not isinstance(script, str):
+                return web.json_response({"error": "script must be a string"}, status=400)
+            if no_agent is not None and not isinstance(no_agent, bool):
+                return web.json_response({"error": "no_agent must be a boolean"}, status=400)
+            if context_from is not None and not (
+                isinstance(context_from, str)
+                or (isinstance(context_from, list) and all(isinstance(j, str) for j in context_from))
+            ):
+                return web.json_response(
+                    {"error": "context_from must be a job id or list of job ids"}, status=400,
+                )
 
             if not name:
                 return web.json_response({"error": "Name is required"}, status=400)
@@ -3220,10 +3246,22 @@ class APIServerAdapter(BasePlatformAdapter):
                 kwargs["skills"] = skills
             if repeat is not None:
                 kwargs["repeat"] = repeat
+            if model:
+                kwargs["model"] = model
+            if script:
+                kwargs["script"] = script
+            if no_agent is not None:
+                kwargs["no_agent"] = no_agent
+            if context_from:
+                kwargs["context_from"] = context_from
 
             job = _cron_create(**kwargs)
             _notify_cron_provider_jobs_changed()
             return web.json_response({"job": job})
+        except ValueError as e:
+            # create_job() surfaces config errors (e.g. no_agent without a
+            # script) as ValueError — that's caller error, not server error.
+            return web.json_response({"error": str(e)}, status=400)
         except Exception as e:
             return web.json_response({"error": str(e)}, status=500)
 
@@ -3360,6 +3398,32 @@ class APIServerAdapter(BasePlatformAdapter):
             if not job:
                 return web.json_response({"error": "Job not found"}, status=404)
             return web.json_response({"job": job})
+        except Exception as e:
+            return web.json_response({"error": str(e)}, status=500)
+
+    async def _handle_stop_job(self, request: "web.Request") -> "web.Response":
+        """POST /api/jobs/{job_id}/stop — interrupt the in-flight run of a job
+        (bossip fork). Mirrors /v1/runs/{id}/stop semantics: best-effort
+        ``agent.interrupt()`` — the conversation loop exits at its next
+        checkpoint; the run then surfaces as failed/interrupted. Returns
+        ``stopped: false`` when the job has no run currently executing
+        (that's not an error — there is simply nothing to stop)."""
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        cron_err = self._check_jobs_available()
+        if cron_err:
+            return cron_err
+        job_id, id_err = self._check_job_id(request)
+        if id_err:
+            return id_err
+        try:
+            job = _cron_get(job_id)
+            if not job:
+                return web.json_response({"error": "Job not found"}, status=404)
+            from cron.scheduler import stop_running_job
+            stopped = stop_running_job(job_id)
+            return web.json_response({"ok": True, "stopped": stopped})
         except Exception as e:
             return web.json_response({"error": str(e)}, status=500)
 
@@ -4275,6 +4339,7 @@ class APIServerAdapter(BasePlatformAdapter):
             self._app.router.add_post("/api/jobs/{job_id}/pause", self._handle_pause_job)
             self._app.router.add_post("/api/jobs/{job_id}/resume", self._handle_resume_job)
             self._app.router.add_post("/api/jobs/{job_id}/run", self._handle_run_job)
+            self._app.router.add_post("/api/jobs/{job_id}/stop", self._handle_stop_job)
 
             # Chronos managed-cron fire webhook (NAS → agent). Authenticated by a
             # NAS-minted JWT (NOT API_SERVER_KEY), so it has its own auth path.

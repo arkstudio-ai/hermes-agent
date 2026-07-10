@@ -31,7 +31,7 @@ except ImportError:
     except ImportError:
         msvcrt = None
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 # Add parent directory to path for imports BEFORE repo-level imports.
 # Without this, standalone invocations (e.g. after `hermes update` reloads
@@ -219,6 +219,29 @@ _parallel_pool: Optional[concurrent.futures.ThreadPoolExecutor] = None
 _parallel_pool_max_workers: Optional[int] = None
 _running_job_ids: set = set()
 _running_lock = threading.Lock()
+
+# bossip fork: live agent handles of in-flight cron runs, keyed by job id
+# (one run per job at a time — guaranteed by the _running_job_ids guard).
+# Lets POST /api/jobs/{id}/stop interrupt a specific run; without this the
+# only mid-run kill switch is the inactivity timeout.
+_running_agents: Dict[str, Any] = {}
+
+
+def stop_running_job(job_id: str, reason: str = "Stop requested via API") -> bool:
+    """Interrupt the in-flight run of *job_id* (bossip fork, used by the
+    gateway's POST /api/jobs/{id}/stop). Best-effort: ``agent.interrupt()``
+    makes run_conversation exit at its next checkpoint — same semantics as
+    /v1/runs stop. Returns False when no run of that job is executing."""
+    with _running_lock:
+        agent = _running_agents.get(job_id)
+    if agent is None or not hasattr(agent, "interrupt"):
+        return False
+    try:
+        agent.interrupt(reason)
+        return True
+    except Exception:
+        logger.exception("stop_running_job(%s): interrupt failed", job_id)
+        return False
 
 # Sequential (env-mutating) cron jobs — workdir jobs that touch
 # process-global runtime state — must run one at a time, but must NOT block the
@@ -1825,7 +1848,11 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
             session_id=_cron_session_id,
             session_db=_session_db,
         )
-        
+        # bossip fork: expose the live agent to stop_running_job() (unregistered
+        # in this function's finally — the handle must never outlive the run).
+        with _running_lock:
+            _running_agents[job_id] = agent
+
         # Run the agent with an *inactivity*-based timeout: the job can run
         # for hours if it's actively calling tools / receiving stream tokens,
         # but a hung API call or stuck tool with no activity for the configured
@@ -1984,6 +2011,10 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
         return False, output, "", error_msg
 
     finally:
+        # bossip fork: drop the stop-registry handle before any other cleanup
+        # so a late stop request can't interrupt an agent that's shutting down.
+        with _running_lock:
+            _running_agents.pop(job_id, None)
         # Restore TERMINAL_CWD to whatever it was before this job ran.  We
         # only ever mutate it when the job has a workdir; see the setup block
         # at the top of run_job for the serialization guarantee.
