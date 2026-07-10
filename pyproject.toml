@@ -11,7 +11,7 @@ name = "hermes-agent"
 # pip treats 0.17.0+bossip.N as == 0.17.0 for dependency resolution, and
 # desktops pinned to hermes-agent==0.17.0 accept the wheel when installed
 # by direct URL/file via update-hermes.sh. Bump .N per fork release.
-version = "0.17.0+bossip.3"
+version = "0.17.0+bossip.4"
 description = "The self-improving AI agent — creates skills from experience, improves them during use, and runs anywhere"
 readme = "README.md"
 # Upper bound is load-bearing, not cosmetic. uv resolves the project's

@@ -225,6 +225,12 @@ _running_lock = threading.Lock()
 # Lets POST /api/jobs/{id}/stop interrupt a specific run; without this the
 # only mid-run kill switch is the inactivity timeout.
 _running_agents: Dict[str, Any] = {}
+# Jobs whose in-flight run was stopped via the API. agent.interrupt() makes
+# run_conversation exit *gracefully* — the returned result carries normal
+# completed/failed flags and the partial text as final_response, so run_job's
+# failure check alone would record the run as ok. run_job consumes this marker
+# after the result comes back and forces interrupted semantics instead.
+_stopped_job_ids: set = set()
 
 
 def stop_running_job(job_id: str, reason: str = "Stop requested via API") -> bool:
@@ -234,14 +240,25 @@ def stop_running_job(job_id: str, reason: str = "Stop requested via API") -> boo
     /v1/runs stop. Returns False when no run of that job is executing."""
     with _running_lock:
         agent = _running_agents.get(job_id)
-    if agent is None or not hasattr(agent, "interrupt"):
-        return False
+        if agent is None or not hasattr(agent, "interrupt"):
+            return False
+        # Mark before interrupting so run_job can't observe the result without
+        # seeing the marker (both sides synchronize on _running_lock).
+        _stopped_job_ids.add(job_id)
     try:
         agent.interrupt(reason)
         return True
     except Exception:
         logger.exception("stop_running_job(%s): interrupt failed", job_id)
         return False
+
+
+def _consume_stop_marker(job_id: str) -> bool:
+    """Pop-and-return whether *job_id*'s current run was stopped via the API."""
+    with _running_lock:
+        was_stopped = job_id in _stopped_job_ids
+        _stopped_job_ids.discard(job_id)
+    return was_stopped
 
 # Sequential (env-mutating) cron jobs — workdir jobs that touch
 # process-global runtime state — must run one at a time, but must NOT block the
@@ -1947,6 +1964,15 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
                 f"agent.run_conversation returned {type(result).__name__} instead of dict: {result!r}"
             )
 
+        # bossip fork: an API stop interrupts the agent, but run_conversation
+        # exits gracefully — result flags look like success and final_response
+        # holds the truncated partial answer. Without this check the stopped
+        # run would be recorded (and delivered) as ok.
+        if _consume_stop_marker(job_id):
+            raise RuntimeError(
+                "Run stopped via API (agent.interrupt) — partial output discarded"
+            )
+
         # If the agent itself reported failure (e.g. all retries exhausted on
         # API errors, model abort, mid-run interrupt), do not silently mark the
         # job as successful. run_agent populates `failed=True`/`completed=False`
@@ -2012,9 +2038,12 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
 
     finally:
         # bossip fork: drop the stop-registry handle before any other cleanup
-        # so a late stop request can't interrupt an agent that's shutting down.
+        # so a late stop request can't interrupt an agent that's shutting down;
+        # clear any unconsumed stop marker (e.g. run failed on its own first)
+        # so it can't leak into the job's next run.
         with _running_lock:
             _running_agents.pop(job_id, None)
+            _stopped_job_ids.discard(job_id)
         # Restore TERMINAL_CWD to whatever it was before this job ran.  We
         # only ever mutate it when the job has a workdir; see the setup block
         # at the top of run_job for the serialization guarantee.

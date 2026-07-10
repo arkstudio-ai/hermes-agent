@@ -2759,3 +2759,80 @@ class TestHomeTargetEnvVarRegistry:
         from cron.scheduler import _HOME_TARGET_ENV_VARS
 
         assert _HOME_TARGET_ENV_VARS.get("whatsapp") == "WHATSAPP_HOME_CHANNEL"
+
+
+class TestRunJobApiStop:
+    """bossip fork: POST /api/jobs/{id}/stop must surface as an interrupted
+    (failed) run — agent.interrupt() makes run_conversation exit gracefully
+    with success-looking result flags, so run_job consumes a stop marker."""
+
+    _PATCH_RUNTIME = {
+        "api_key": "test-key",
+        "base_url": "https://example.invalid/v1",
+        "provider": "openrouter",
+        "api_mode": "chat_completions",
+    }
+
+    def _run(self, tmp_path, run_side_effect):
+        fake_db = MagicMock()
+        job = {"id": "stop-job", "name": "stopper", "prompt": "count slowly"}
+        with patch("cron.scheduler._hermes_home", tmp_path), \
+             patch("cron.scheduler._resolve_origin", return_value=None), \
+             patch("dotenv.load_dotenv"), \
+             patch("hermes_state.SessionDB", return_value=fake_db), \
+             patch(
+                 "hermes_cli.runtime_provider.resolve_runtime_provider",
+                 return_value=self._PATCH_RUNTIME,
+             ), \
+             patch("run_agent.AIAgent") as mock_agent_cls:
+            mock_agent = MagicMock()
+            mock_agent.run_conversation.side_effect = run_side_effect
+            mock_agent_cls.return_value = mock_agent
+            result = run_job(job)
+        return result, mock_agent
+
+    def test_api_stop_mid_run_records_interrupted_not_ok(self, tmp_path):
+        from cron.scheduler import stop_running_job
+
+        def _mid_run(prompt):
+            # Simulate the gateway stop arriving while the run is in flight:
+            # the registry must hold the live handle at this point.
+            assert stop_running_job("stop-job") is True
+            # Graceful interrupt exit: flags look like success, partial text.
+            return {"final_response": "partial answ", "completed": True}
+
+        (success, output, final_response, error), mock_agent = self._run(
+            tmp_path, _mid_run,
+        )
+        assert success is False
+        assert "stopped via API" in (error or "")
+        assert final_response == ""
+        mock_agent.interrupt.assert_called_once()
+
+    def test_stop_marker_does_not_leak_into_next_run(self, tmp_path):
+        from cron.scheduler import stop_running_job
+
+        def _mid_run(prompt):
+            stop_running_job("stop-job")
+            return {"final_response": "partial", "completed": True}
+
+        (success1, *_), _ = self._run(tmp_path, _mid_run)
+        assert success1 is False
+        # Next run of the same job id completes normally — marker consumed.
+        (success2, _, final2, error2), _ = self._run(
+            tmp_path, lambda prompt: {"final_response": "ok"},
+        )
+        assert success2 is True
+        assert final2 == "ok"
+        assert error2 is None
+
+    def test_stop_with_no_run_in_flight_is_false_and_harmless(self, tmp_path):
+        from cron.scheduler import stop_running_job
+
+        assert stop_running_job("stop-job") is False
+        (success, _, final_response, error), _ = self._run(
+            tmp_path, lambda prompt: {"final_response": "ok"},
+        )
+        assert success is True
+        assert final_response == "ok"
+        assert error is None
