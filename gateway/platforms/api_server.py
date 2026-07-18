@@ -40,6 +40,7 @@ import os
 import socket as _socket
 import re
 import sqlite3
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -92,6 +93,31 @@ MAX_REQUEST_BYTES = 10_000_000  # 10 MB — accommodates long agent conversation
 CHAT_COMPLETIONS_SSE_KEEPALIVE_SECONDS = 30.0
 MAX_NORMALIZED_TEXT_LENGTH = 65_536  # 64 KB cap for normalized content parts
 MAX_CONTENT_LIST_SIZE = 1_000  # Max items when content is an array
+
+
+class _DeferredAgentInterrupt:
+    """Accept stop requests even before the executor has created its agent."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._agent: Any = None
+        self._pending_reason: Optional[str] = None
+
+    def bind(self, agent: Any) -> None:
+        with self._lock:
+            self._agent = agent
+            reason = self._pending_reason
+        if reason:
+            agent.interrupt(reason)
+
+    def interrupt(self, reason: Optional[str] = None) -> None:
+        message = reason or "Stop requested via API"
+        with self._lock:
+            agent = self._agent
+            if agent is None:
+                self._pending_reason = message
+                return
+        agent.interrupt(message)
 
 
 def _coerce_port(value: Any, default: int = DEFAULT_PORT) -> int:
@@ -1628,6 +1654,8 @@ class APIServerAdapter(BasePlatformAdapter):
         message_id = f"msg_{uuid.uuid4().hex}"
         run_id = f"run_{uuid.uuid4().hex}"
         seq = 0
+        agent_ref = [None]
+        agent_control = _DeferredAgentInterrupt()
 
         def _event_payload(name: str, payload: Dict[str, Any]) -> tuple[str, Dict[str, Any]]:
             nonlocal seq
@@ -1665,6 +1693,7 @@ class APIServerAdapter(BasePlatformAdapter):
 
         async def _run_and_signal() -> None:
             try:
+                self._set_run_status(run_id, "running", last_event="run.started")
                 await queue.put(_event_payload("run.started", {"user_message": {"role": "user", "content": user_message}}))
                 await queue.put(_event_payload("message.started", {"message": {"id": message_id, "role": "assistant"}}))
                 history = self._conversation_history_for_session(session_id)
@@ -1676,6 +1705,8 @@ class APIServerAdapter(BasePlatformAdapter):
                     stream_delta_callback=_delta,
                     tool_progress_callback=_tool_progress,
                     gateway_session_key=gateway_session_key,
+                    agent_ref=agent_ref,
+                    agent_ready_callback=agent_control.bind,
                 )
                 final_response = result.get("final_response", "") if isinstance(result, dict) else ""
                 effective_session_id = result.get("session_id", session_id) if isinstance(result, dict) else session_id
@@ -1695,14 +1726,31 @@ class APIServerAdapter(BasePlatformAdapter):
                     "messages": turn_messages,
                     "usage": usage,
                 }))
+                self._set_run_status(run_id, "completed", last_event="run.completed")
+            except asyncio.CancelledError:
+                self._set_run_status(run_id, "cancelled", last_event="run.cancelled")
+                raise
             except Exception as exc:
                 logger.exception("[api_server] session chat stream failed")
+                self._set_run_status(
+                    run_id,
+                    "failed",
+                    last_event="run.failed",
+                    error=str(exc),
+                )
                 await queue.put(_event_payload("error", {"message": str(exc)}))
             finally:
+                current_task = asyncio.current_task()
+                if self._active_run_agents.get(run_id) is agent_control:
+                    self._active_run_agents.pop(run_id, None)
+                if self._active_run_tasks.get(run_id) is current_task:
+                    self._active_run_tasks.pop(run_id, None)
                 await queue.put(_event_payload("done", {}))
                 await queue.put(None)
 
+        self._active_run_agents[run_id] = agent_control
         task = asyncio.create_task(_run_and_signal())
+        self._active_run_tasks[run_id] = task
         try:
             self._background_tasks.add(task)
         except TypeError:
@@ -1735,11 +1783,23 @@ class APIServerAdapter(BasePlatformAdapter):
                 data = json.dumps(payload, ensure_ascii=False)
                 await response.write(f"event: {name}\ndata: {data}\n\n".encode("utf-8"))
                 last_write = time.monotonic()
-        except (asyncio.CancelledError, ConnectionResetError):
-            task.cancel()
+        except asyncio.CancelledError:
             raise
         except Exception as exc:
             logger.debug("[api_server] session SSE stream error: %s", exc)
+        finally:
+            if not task.done():
+                try:
+                    agent_control.interrupt("Session SSE client disconnected")
+                except Exception:
+                    pass
+                task.cancel()
+                try:
+                    await asyncio.wait_for(asyncio.shield(task), timeout=5.0)
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    pass
         return response
 
     async def _handle_chat_completions(self, request: "web.Request") -> "web.Response":
@@ -3643,6 +3703,7 @@ class APIServerAdapter(BasePlatformAdapter):
         tool_start_callback=None,
         tool_complete_callback=None,
         agent_ref: Optional[list] = None,
+        agent_ready_callback=None,
         gateway_session_key: Optional[str] = None,
     ) -> tuple:
         """
@@ -3679,6 +3740,8 @@ class APIServerAdapter(BasePlatformAdapter):
                 )
                 if agent_ref is not None:
                     agent_ref[0] = agent
+                if agent_ready_callback is not None:
+                    agent_ready_callback(agent)
                 effective_task_id = session_id or str(uuid.uuid4())
                 result = agent.run_conversation(
                     user_message=user_message,

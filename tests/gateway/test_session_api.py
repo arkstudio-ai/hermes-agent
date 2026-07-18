@@ -1,5 +1,7 @@
 """Focused tests for API server session-control endpoints."""
 
+import asyncio
+import threading
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -48,6 +50,7 @@ def _create_session_app(adapter: APIServerAdapter) -> web.Application:
     app.router.add_post("/api/sessions/{session_id}/fork", adapter._handle_fork_session)
     app.router.add_post("/api/sessions/{session_id}/chat", adapter._handle_session_chat)
     app.router.add_post("/api/sessions/{session_id}/chat/stream", adapter._handle_session_chat_stream)
+    app.router.add_post("/v1/runs/{run_id}/stop", adapter._handle_stop_run)
     return app
 
 
@@ -338,6 +341,56 @@ async def test_session_chat_stream_emits_lifecycle_events_and_keepalive_safe_sha
     assert "event: assistant.completed" in body
     assert "event: run.completed" in body
     assert "event: done" in body
+
+
+@pytest.mark.asyncio
+async def test_session_chat_stream_stop_interrupts_agent_even_before_creation(adapter, session_db):
+    """The run id emitted by session streaming must use the normal stop registry."""
+    session_id = session_db.create_session("stoppable-stream-session", "api_server")
+    creation_allowed = threading.Event()
+    interrupted = threading.Event()
+
+    class SlowAgent:
+        session_prompt_tokens = 0
+        session_completion_tokens = 0
+        session_total_tokens = 0
+
+        def __init__(self):
+            self.session_id = session_id
+
+        def interrupt(self, _reason=None):
+            interrupted.set()
+
+        def run_conversation(self, **_kwargs):
+            interrupted.wait(timeout=2)
+            return {"final_response": "stopped"}
+
+    def create_agent(**_kwargs):
+        creation_allowed.wait(timeout=2)
+        return SlowAgent()
+
+    app = _create_session_app(adapter)
+    with patch.object(adapter, "_create_agent", side_effect=create_agent):
+        async with TestClient(TestServer(app)) as cli:
+            stream_resp = await cli.post(
+                f"/api/sessions/{session_id}/chat/stream",
+                json={"message": "keep working"},
+            )
+            assert stream_resp.status == 200
+            run_ids = list(adapter._active_run_tasks)
+            assert len(run_ids) == 1
+            run_id = run_ids[0]
+
+            stop_resp = await cli.post(f"/v1/runs/{run_id}/stop")
+            assert stop_resp.status == 200
+            creation_allowed.set()
+
+            assert await asyncio.to_thread(interrupted.wait, 2)
+            body = await asyncio.wait_for(stream_resp.text(), timeout=2)
+
+    assert "event: done" in body
+    assert run_id not in adapter._active_run_agents
+    assert run_id not in adapter._active_run_tasks
 
 
 @pytest.mark.asyncio
